@@ -22,6 +22,7 @@ import monitorExtension, {
   type MonitorLimits,
   monitorAllowed,
   SUPPRESSION_LIMIT_MS,
+  shellInvocation,
   suppressionNotice,
   tokenBucket,
 } from '../extensions/monitor.ts'
@@ -455,6 +456,30 @@ describe('monitorAllowed', () => {
   it('allows a UI session and refuses one without a UI', () => {
     expect(monitorAllowed({ hasUI: true })).toBeUndefined()
     expect(monitorAllowed({ hasUI: false })).toMatch(/without a UI/)
+  })
+})
+
+describe('shellInvocation', () => {
+  const env = { PATH: '/usr/bin' }
+
+  it('appends the command to the arguments of a shell that takes it there', () => {
+    expect(shellInvocation({ shell: '/bin/bash', args: ['-c'] }, 'echo hi', env)).toEqual({ args: ['-c', 'echo hi'], env, stdin: undefined })
+    expect(shellInvocation({ shell: '/bin/bash', args: ['-c'], commandTransport: 'argv' }, 'echo hi', env)).toEqual({ args: ['-c', 'echo hi'], env, stdin: undefined })
+  })
+
+  it('writes the command to the input of a shell that reads it there', () => {
+    expect(shellInvocation({ shell: 'bash.exe', args: ['-s'], commandTransport: 'stdin' }, 'echo hi', env)).toEqual({ args: ['-s'], env, stdin: 'echo hi' })
+  })
+
+  it('puts the command in PI_BASH_COMMAND for a shell that reads it from the environment', () => {
+    const invocation = shellInvocation({ shell: 'bash.exe', args: ['-c', 'runner'], commandTransport: 'env' }, 'echo hi', env)
+    expect(invocation).toEqual({ args: ['-c', 'runner'], env: { PATH: '/usr/bin', PI_BASH_COMMAND: 'echo hi' }, stdin: undefined })
+    expect(env).toEqual({ PATH: '/usr/bin' })
+  })
+
+  it('adds PI_BASH_COMMAND to the process environment when the run has none of its own', () => {
+    const invocation = shellInvocation({ shell: 'bash.exe', args: ['-c', 'runner'], commandTransport: 'env' }, 'echo hi', undefined)
+    expect(invocation.env).toEqual({ ...process.env, PI_BASH_COMMAND: 'echo hi' })
   })
 })
 
