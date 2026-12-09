@@ -39,8 +39,10 @@ import * as fs from 'node:fs'
 import { constants as osConstants } from 'node:os'
 import * as path from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
-
-import { type AgentToolResult, type BashOperations, createBashToolDefinition, type ExtensionAPI, type ExtensionContext, type ExtensionToolContext, formatSize, getShellConfig, SettingsManager } from '@earendil-works/pi-coding-agent'
+// The namespace, for SHELL_COMMAND_ENV_VAR: pi before 1.8.0 does not export it, and a
+// named import of a missing export would stop this module from loading there.
+import * as piCodingAgent from '@earendil-works/pi-coding-agent'
+import { type AgentToolResult, type BashOperations, createBashToolDefinition, type ExtensionAPI, type ExtensionContext, type ExtensionToolContext, formatSize, getShellConfig, SettingsManager, type ShellConfig } from '@earendil-works/pi-coding-agent'
 import { Type } from 'typebox'
 
 import { allShells, type BackgroundShell, commandPreview, MAX_OUTPUT_BYTES, registerShell, settleShell, shellOutputDir, shellSettings, stopAllShells, stopShell } from './internal/background-shells.ts'
@@ -301,6 +303,15 @@ interface SplitRun {
   onStderr: (data: Buffer) => void
 }
 
+/** How `command` reaches the shell: appended to its arguments, written to its input,
+ * or in the environment variable its runner argument reads (bash builds for Windows). */
+export function shellInvocation(shell: ShellConfig, command: string, env: NodeJS.ProcessEnv | undefined): { args: string[]; env: NodeJS.ProcessEnv | undefined; stdin: string | undefined } {
+  const transport = shell.commandTransport ?? 'argv'
+  if (transport === 'stdin') return { args: shell.args, env, stdin: command }
+  if (transport === 'env') return { args: shell.args, env: { ...(env ?? process.env), [piCodingAgent.SHELL_COMMAND_ENV_VAR]: command }, stdin: undefined }
+  return { args: [...shell.args, command], env, stdin: undefined }
+}
+
 /** Run `command` in the shell pi's bash tool resolves, with stdout and stderr apart:
  * pi's local bash operations hand both streams to one callback. Resolves with the exit
  * code once both streams have closed, and rejects for a command that could not start. */
@@ -308,12 +319,13 @@ function execSplit(command: string, run: SplitRun): Promise<number> {
   return new Promise((resolve, reject) => {
     if (!fs.existsSync(run.cwd)) throw new Error(`Working directory does not exist: ${run.cwd}`)
     const shell = getShellConfig(run.shellPath)
-    const fromStdin = shell.commandTransport === 'stdin'
+    const invocation = shellInvocation(shell, command, run.env)
+    const fromStdin = invocation.stdin !== undefined
     // Its own process group off Windows, so the kill reaches what the shell spawned.
-    const child = spawn(shell.shell, fromStdin ? shell.args : [...shell.args, command], { cwd: run.cwd, env: run.env, detached: process.platform !== 'win32', stdio: [fromStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'], windowsHide: true })
+    const child = spawn(shell.shell, invocation.args, { cwd: run.cwd, env: invocation.env, detached: process.platform !== 'win32', stdio: [fromStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'], windowsHide: true })
     if (fromStdin) {
       child.stdin?.on('error', () => {})
-      child.stdin?.end(command)
+      child.stdin?.end(invocation.stdin)
     }
     const kill = (): void => killProcessTree(child, 'SIGKILL')
     if (run.signal.aborted) kill()
