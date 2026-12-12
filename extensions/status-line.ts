@@ -156,7 +156,7 @@ function liveRateLimits(snapshot: RateLimitSnapshot): RateLimitSnapshot | undefi
 }
 
 /** The five-hour and seven-day utilization windows Claude's statusline reports,
- * from the unified rate-limit response headers. Undefined when neither is present
+ * from Anthropic's unified rate-limit response headers. Undefined when neither is present
  * so a response without them never clobbers an earlier snapshot. */
 function parseRateLimits(headers: Record<string, string>): RateLimitSnapshot | undefined {
   const fiveHour = readRateLimitWindow(headers, 'unified-5h')
@@ -166,6 +166,34 @@ function parseRateLimits(headers: Record<string, string>): RateLimitSnapshot | u
   if (fiveHour) snapshot.five_hour = fiveHour
   if (sevenDay) snapshot.seven_day = sevenDay
   return snapshot
+}
+
+/** One window from a Codex `codex.rate_limits` stream event, keyed by its length:
+ * 300 minutes is Claude's five_hour window and 10080 its seven_day. used_percent is
+ * already 0 to 100 and reset_at already epoch seconds. Malformed input yields nothing. */
+function readCodexWindow(value: unknown): { key: 'five_hour' | 'seven_day'; window: RateLimitWindow } | undefined {
+  if (typeof value !== 'object' || value === null) return undefined
+  const { used_percent: used, window_minutes: minutes, reset_at: resetAt } = value as Record<string, unknown>
+  const key = minutes === 300 ? 'five_hour' : minutes === 10080 ? 'seven_day' : undefined
+  if (!key || typeof used !== 'number' || !Number.isFinite(used)) return undefined
+  const window: RateLimitWindow = { used_percentage: Math.max(0, Math.min(100, used)) }
+  if (typeof resetAt === 'number' && Number.isFinite(resetAt)) window.resets_at = resetAt
+  return { key, window }
+}
+
+/** The five-hour and seven-day windows from Codex's `codex.rate_limits` stream event,
+ * which carries the rate limits a WebSocket transport never sends as headers.
+ * Undefined when no window maps, so it never clobbers an earlier snapshot. */
+function parseCodexRateLimits(data: unknown): RateLimitSnapshot | undefined {
+  if (typeof data !== 'object' || data === null) return undefined
+  const { type, rate_limits: limits } = data as Record<string, unknown>
+  if (type !== 'codex.rate_limits' || typeof limits !== 'object' || limits === null) return undefined
+  const { primary, secondary } = limits as Record<string, unknown>
+  const snapshot: RateLimitSnapshot = {}
+  for (const entry of [readCodexWindow(primary), readCodexWindow(secondary)]) {
+    if (entry) snapshot[entry.key] = entry.window
+  }
+  return snapshot.five_hour || snapshot.seven_day ? snapshot : undefined
 }
 
 export interface StatusLineConfig {
@@ -248,8 +276,9 @@ export default function statusLine(pi: ExtensionAPI) {
   let apiDurationMs = 0
   let requestStartMs: number | undefined
   let lastUsage: { input: number; output: number; cacheRead: number; cacheWrite: number; totalTokens: number } | undefined
-  // The most recent rate-limit snapshot parsed from provider response headers, and
-  // a once-per-session guard so a 429 warns the user only the first time it lands.
+  // The most recent rate-limit snapshot, from Anthropic response headers or Codex's
+  // rate-limit stream event, and a once-per-session guard so a 429 warns the user
+  // only the first time it lands.
   let rateLimits: RateLimitSnapshot | undefined
   /** The provider of the model whose response produced `rateLimits`. */
   let rateLimitsProvider: string | undefined
@@ -461,18 +490,20 @@ export default function statusLine(pi: ExtensionAPI) {
   pi.on('before_provider_request', () => {
     requestStartMs = Date.now()
   })
+  /** Adopts a fresh rate-limit snapshot from either source; undefined is a no-op. */
+  const recordRateLimits = (snapshot: RateLimitSnapshot | undefined, ctx: ExtensionContext): void => {
+    if (!snapshot) return
+    rateLimits = snapshot
+    rateLimitsProvider = ctx.model?.provider
+    scheduleExpiryRefresh(snapshot)
+  }
   pi.on('after_provider_response', (event, ctx) => {
     if (requestStartMs !== undefined) apiDurationMs += Date.now() - requestStartMs
     requestStartMs = undefined
     // Rate-limit windows and 429 handling ride on the same response event. Header
     // names and presence vary, so parse only what is there and never throw.
     const headers = normalizeHeaders(event.headers)
-    const snapshot = parseRateLimits(headers)
-    if (snapshot) {
-      rateLimits = snapshot
-      rateLimitsProvider = ctx.model?.provider
-      scheduleExpiryRefresh(snapshot)
-    }
+    recordRateLimits(parseRateLimits(headers), ctx)
     if (event.status === 429 && !rateLimitWarned) {
       rateLimitWarned = true
       const retryAfter = headers['retry-after']
@@ -483,6 +514,11 @@ export default function statusLine(pi: ExtensionAPI) {
         // The session may be gone by the time a late response lands; nothing to warn.
       }
     }
+  })
+  // Codex runs over WebSocket, where after_provider_response never fires; its
+  // rate-limit windows arrive as a parsed stream event instead.
+  pi.on('provider_stream_event', (event, ctx) => {
+    recordRateLimits(parseCodexRateLimits(event.data), ctx)
   })
   // The last message's token usage, for the breakdown getContextUsage() omits,
   // and the running cost total, so renders never re-walk the branch.
