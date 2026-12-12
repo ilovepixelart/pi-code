@@ -819,6 +819,88 @@ describe('statusLine rate limits', () => {
     expect(payload.rate_limits).toBeUndefined()
   })
 
+  describe('from Codex rate-limit stream events', () => {
+    // Codex runs over WebSocket, where after_provider_response never fires; its windows
+    // arrive as a `codex.rate_limits` stream event instead.
+    const codexEvent = (data: unknown, api = 'openai-codex-responses') => ({ type: 'provider_stream_event', provider: 'openai-codex', api, model: 'gpt-6.2-astra', data })
+    const runWith = async (event: Record<string, unknown>, switchProvider = false) => {
+      const cwd = tempDir()
+      writeSettings(hoisted.home, 'settings.json', { statusLine: { type: 'command', command: 'seg.sh' } })
+      hoisted.result = { code: 0, stdout: 'x', stderr: '', timedOut: false }
+      const { handlers, ctx } = setup(cwd)
+      const previousModel = { provider: 'openai-codex', id: 'gpt-6.2-astra' }
+      Object.assign(ctx, { model: previousModel })
+      vi.useFakeTimers()
+      vi.setSystemTime(new Date('2026-08-16T00:00:00Z'))
+      await handlers.get('session_start')?.({}, ctx)
+      await vi.advanceTimersByTimeAsync(400)
+      if (switchProvider) {
+        const model = { provider: 'anthropic', id: 'claude-sonnet-4-5' }
+        Object.assign(ctx, { model })
+        await handlers.get('model_select')?.({ type: 'model_select', previousModel, model, source: 'set' }, ctx)
+      }
+      await handlers.get('provider_stream_event')?.(event, ctx)
+      await handlers.get('turn_end')?.({}, ctx)
+      await vi.advanceTimersByTimeAsync(400)
+      return hoisted.runs.at(-1)?.payload as Record<string, unknown>
+    }
+    const resetAt = Date.parse('2026-08-20T00:00:00Z') / 1000
+    const fiveHourResetAt = Date.parse('2026-08-16T03:00:00Z') / 1000
+
+    it('maps a 10080-minute primary window to seven_day', async () => {
+      const payload = await runWith(
+        codexEvent({
+          type: 'codex.rate_limits',
+          plan_type: 'pro',
+          rate_limits: { allowed: true, limit_reached: false, primary: { used_percent: 5, window_minutes: 10080, reset_after_seconds: 576855, reset_at: resetAt }, secondary: null },
+          code_review_rate_limits: null,
+          additional_rate_limits: null,
+          credits: { has_credits: false, unlimited: false, balance: '0' },
+          promo: null,
+        }),
+      )
+      expect(payload.rate_limits).toEqual({ seven_day: { used_percentage: 5, resets_at: resetAt } })
+    })
+
+    it('maps a 300-minute primary and 10080-minute secondary to both windows', async () => {
+      const payload = await runWith(
+        codexEvent({
+          type: 'codex.rate_limits',
+          rate_limits: {
+            primary: { used_percent: 42.5, window_minutes: 300, reset_at: fiveHourResetAt },
+            secondary: { used_percent: 130, window_minutes: 10080, reset_at: resetAt },
+          },
+        }),
+      )
+      expect(payload.rate_limits).toEqual({ five_hour: { used_percentage: 42.5, resets_at: fiveHourResetAt }, seven_day: { used_percentage: 100, resets_at: resetAt } })
+    })
+
+    it('ignores a late Codex event after switching to Anthropic', async () => {
+      const event = codexEvent({ type: 'codex.rate_limits', rate_limits: { primary: { used_percent: 5, window_minutes: 10080, reset_at: resetAt } } })
+      expect((await runWith(event, true)).rate_limits).toBeUndefined()
+    })
+
+    it('ignores a window length it cannot map', async () => {
+      const payload = await runWith(codexEvent({ type: 'codex.rate_limits', rate_limits: { primary: { used_percent: 5, window_minutes: 60, reset_at: resetAt }, secondary: null } }))
+      expect(payload.rate_limits).toBeUndefined()
+    })
+
+    it.each([
+      ['a non-object payload', 'codex.rate_limits'],
+      ['a missing rate_limits', { type: 'codex.rate_limits' }],
+      ['string fields', { type: 'codex.rate_limits', rate_limits: { primary: { used_percent: '5', window_minutes: '10080', reset_at: 'soon' }, secondary: 'x' } }],
+      ['null data', null],
+    ])('leaves rate_limits absent for %s', async (_label, data) => {
+      const payload = await runWith(codexEvent(data))
+      expect(payload.rate_limits).toBeUndefined()
+    })
+
+    it('ignores a stream event that is not a Codex rate-limit event', async () => {
+      const payload = await runWith(codexEvent({ type: 'response.output_text.delta', rate_limits: { primary: { used_percent: 5, window_minutes: 10080, reset_at: resetAt } } }, 'openai-responses'))
+      expect(payload.rate_limits).toBeUndefined()
+    })
+  })
+
   it('warns once per session on a 429 with the retry-after delay', async () => {
     const cwd = tempDir()
     writeSettings(hoisted.home, 'settings.json', { statusLine: { type: 'command', command: 'seg.sh' } })
