@@ -518,6 +518,8 @@ export default function statusLine(pi: ExtensionAPI) {
   // Codex runs over WebSocket, where after_provider_response never fires; its
   // rate-limit windows arrive as a parsed stream event instead.
   pi.on('provider_stream_event', (event, ctx) => {
+    // The active model can change while the previous request is still streaming.
+    if (event.provider !== ctx.model?.provider) return
     recordRateLimits(parseCodexRateLimits(event.data), ctx)
   })
   // The last message's token usage, for the breakdown getContextUsage() omits,

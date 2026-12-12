@@ -823,15 +823,22 @@ describe('statusLine rate limits', () => {
     // Codex runs over WebSocket, where after_provider_response never fires; its windows
     // arrive as a `codex.rate_limits` stream event instead.
     const codexEvent = (data: unknown, api = 'openai-codex-responses') => ({ type: 'provider_stream_event', provider: 'openai-codex', api, model: 'gpt-6.2-astra', data })
-    const runWith = async (event: Record<string, unknown>) => {
+    const runWith = async (event: Record<string, unknown>, switchProvider = false) => {
       const cwd = tempDir()
       writeSettings(hoisted.home, 'settings.json', { statusLine: { type: 'command', command: 'seg.sh' } })
       hoisted.result = { code: 0, stdout: 'x', stderr: '', timedOut: false }
       const { handlers, ctx } = setup(cwd)
+      const previousModel = { provider: 'openai-codex', id: 'gpt-6.2-astra' }
+      Object.assign(ctx, { model: previousModel })
       vi.useFakeTimers()
       vi.setSystemTime(new Date('2026-08-16T00:00:00Z'))
       await handlers.get('session_start')?.({}, ctx)
       await vi.advanceTimersByTimeAsync(400)
+      if (switchProvider) {
+        const model = { provider: 'anthropic', id: 'claude-sonnet-4-5' }
+        Object.assign(ctx, { model })
+        await handlers.get('model_select')?.({ type: 'model_select', previousModel, model, source: 'set' }, ctx)
+      }
       await handlers.get('provider_stream_event')?.(event, ctx)
       await handlers.get('turn_end')?.({}, ctx)
       await vi.advanceTimersByTimeAsync(400)
@@ -866,6 +873,11 @@ describe('statusLine rate limits', () => {
         }),
       )
       expect(payload.rate_limits).toEqual({ five_hour: { used_percentage: 42.5, resets_at: fiveHourResetAt }, seven_day: { used_percentage: 100, resets_at: resetAt } })
+    })
+
+    it('ignores a late Codex event after switching to Anthropic', async () => {
+      const event = codexEvent({ type: 'codex.rate_limits', rate_limits: { primary: { used_percent: 5, window_minutes: 10080, reset_at: resetAt } } })
+      expect((await runWith(event, true)).rate_limits).toBeUndefined()
     })
 
     it('ignores a window length it cannot map', async () => {
