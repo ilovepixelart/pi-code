@@ -320,8 +320,7 @@ describe('goal evaluation', () => {
     expect(calls[0].prompt.indexOf('Assistant: On it.')).toBeLessThan(calls[0].prompt.indexOf('Condition:'))
     expect(calls[0].model.id).toBe('session-model')
     expect(calls[0].options.signal).toBeInstanceOf(AbortSignal)
-    // Claude's evaluator runs with thinking disabled; no thinking level is requested here.
-    expect(calls[0].options.reasoning).toBeUndefined()
+    expect(calls[0].options.reasoning).toBe('medium')
   })
 
   it('includes the goal transcript lines the model saw, from custom message entries', async () => {
@@ -364,16 +363,90 @@ describe('goal evaluation', () => {
   it('evaluates through the session model registry, where extension-registered providers live', async () => {
     const t = setup()
     const models: unknown[] = []
+    const optionsSeen: Array<Record<string, unknown>> = []
     Object.assign(t.ctx.modelRegistry, {
-      streamSimple: (model: unknown) => {
+      streamSimple: (model: unknown, _context: unknown, options?: Record<string, unknown>) => {
         models.push(model)
+        optionsSeen.push(options ?? {})
         return { result: async () => ({ role: 'assistant', content: [{ type: 'text', text: JSON.stringify({ ok: true, reason: 'checked via registry' }) }], usage: {}, stopReason: 'stop' }) as never }
       },
     })
     await t.goal('lint is clean')
     await t.agentEnd()
     expect(models).toEqual([t.ctx.model])
+    expect(optionsSeen).toHaveLength(1)
+    expect(optionsSeen[0]).toMatchObject({ reasoning: 'medium' })
     expect(t.sent[t.sent.length - 1].message.content).toMatch(/\nEvaluator: checked via registry$/)
+  })
+
+  it('parses a verdict cleanly when a thinking block precedes the text block without leaking thinking text', async () => {
+    const t = setup()
+    setCompleteBackend(async (model, context, options) => {
+      calls.push({ model, system: context.systemPrompt, prompt: String(context.messages[0]?.content ?? ''), options })
+      return {
+        role: 'assistant',
+        content: [
+          { type: 'thinking', thinking: 'internal scratchpad: do not leak this' },
+          { type: 'text', text: JSON.stringify({ ok: true, reason: 'all checks passed' }) },
+        ],
+        api: 'x',
+        provider: 'x',
+        model: 'm',
+        usage: {},
+        stopReason: 'stop',
+        timestamp: 0,
+      } as never
+    })
+    await t.goal('all checks pass')
+    await t.agentEnd()
+    expect(calls).toHaveLength(1)
+    expect(calls[0].options.reasoning).toBe('medium')
+    const record = t.sent[t.sent.length - 1]
+    expect(record.message.content).toMatch(/\nEvaluator: all checks passed$/)
+    expect(record.message.content).not.toContain('internal scratchpad')
+  })
+
+  it('treats a thinking-only evaluator response as an unreadable verdict warning and keeps the goal active', async () => {
+    const t = setup()
+    setCompleteBackend(async (model, context, options) => {
+      calls.push({ model, system: context.systemPrompt, prompt: String(context.messages[0]?.content ?? ''), options })
+      return {
+        role: 'assistant',
+        content: [{ type: 'thinking', thinking: 'still thinking with no final answer' }],
+        api: 'x',
+        provider: 'x',
+        model: 'm',
+        usage: {},
+        stopReason: 'stop',
+        timestamp: 0,
+      } as never
+    })
+    await t.goal('all checks pass')
+    await t.agentEnd()
+    expect(calls).toHaveLength(1)
+    expect(calls[0].options.reasoning).toBe('medium')
+    expect(t.continuations()).toEqual([])
+    expect(t.lastNote().level).toBe('warning')
+    expect(t.lastNote().msg).toMatch(/^Goal evaluator error: unreadable verdict:/)
+    expect(t.appended).toEqual([{ type: 'goal', data: { state: 'active', condition: 'all checks pass' } }])
+    await t.goal()
+    expect(t.lastNote().msg).toContain('Goal active: all checks pass (not yet evaluated)')
+  })
+
+  it('passes medium reasoning on every evaluator call across consecutive turns and never omits or alters it', async () => {
+    const t = setup()
+    await t.goal('tests pass')
+    notMet('first run failed')
+    await t.agentEnd()
+    notMet('second run still missing one test')
+    await t.agentEnd()
+    met('all tests green')
+    await t.agentEnd()
+    expect(calls).toHaveLength(3)
+    for (const call of calls) {
+      expect('reasoning' in call.options).toBe(true)
+      expect(call.options.reasoning).toBe('medium')
+    }
   })
 
   it('clears an achieved goal, records the verdict for the model, and keeps it for the status view', async () => {
@@ -515,17 +588,24 @@ describe('goal evaluation', () => {
   })
 
   it('evaluates on ANTHROPIC_DEFAULT_HAIKU_MODEL when it names a model this user can run', async () => {
+    const prev = process.env.ANTHROPIC_DEFAULT_HAIKU_MODEL
     process.env.ANTHROPIC_DEFAULT_HAIKU_MODEL = 'haiku'
-    const t = setup({
-      available: [
-        { id: 'claude-sonnet-5', name: 'Sonnet 5' },
-        { id: 'claude-haiku-4-5', name: 'Haiku 4.5' },
-      ],
-    })
-    await t.goal('done')
-    notMet('x')
-    await t.agentEnd()
-    expect(calls[0].model.id).toBe('claude-haiku-4-5')
+    try {
+      const t = setup({
+        available: [
+          { id: 'claude-sonnet-5', name: 'Sonnet 5' },
+          { id: 'claude-haiku-4-5', name: 'Haiku 4.5' },
+        ],
+      })
+      await t.goal('done')
+      notMet('x')
+      await t.agentEnd()
+      expect(calls[0].model.id).toBe('claude-haiku-4-5')
+      expect(calls[0].options.reasoning).toBe('medium')
+    } finally {
+      if (prev === undefined) delete process.env.ANTHROPIC_DEFAULT_HAIKU_MODEL
+      else process.env.ANTHROPIC_DEFAULT_HAIKU_MODEL = prev
+    }
   })
 
   it('falls back to the session model when ANTHROPIC_DEFAULT_HAIKU_MODEL matches nothing', async () => {

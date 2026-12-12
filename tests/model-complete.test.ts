@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 const runtimeMock = vi.hoisted(() => ({
   createCalls: 0,
   failNextCreate: false,
-  completeCalls: [] as Array<{ model: unknown; context: { systemPrompt?: string; messages: Array<{ content: unknown }> }; options: { maxTokens?: number; signal?: AbortSignal } }>,
+  completeCalls: [] as Array<{ model: unknown; context: { systemPrompt?: string; messages: Array<{ content: unknown }> }; options: { maxTokens?: number; reasoning?: string; signal?: AbortSignal } }>,
   reply: { role: 'assistant', content: [{ type: 'text', text: 'real answer' }], api: 'x', provider: 'x', model: 'm', usage: { input: 3, output: 5, totalTokens: 8 }, stopReason: 'stop', timestamp: 0 },
 }))
 vi.mock('@earendil-works/pi-coding-agent', async (importOriginal) => {
@@ -138,6 +138,56 @@ describe('completeText realBackend wiring', () => {
       expect(call.context.messages[0]?.content).toBe('the question')
       expect(call.options.maxTokens).toBe(321)
       expect(call.options.signal).toBe(signal)
+    } finally {
+      setCompleteBackend(null)
+    }
+  })
+
+  it('forwards reasoning to both ModelRuntime.completeSimple and registry.streamSimple', async () => {
+    runtimeMock.completeCalls.length = 0
+    setCompleteBackend(null)
+    try {
+      const model = { id: 'test-model' } as never
+      await completeText(model, 'standalone prompt', { maxTokens: 200, reasoning: 'medium' })
+      expect(runtimeMock.completeCalls).toHaveLength(1)
+      expect(runtimeMock.completeCalls[0].options).toMatchObject({ maxTokens: 200, reasoning: 'medium' })
+
+      const registryCalls: Array<Record<string, unknown>> = []
+      const registry = {
+        streamSimple: (_m: unknown, _ctx: unknown, options?: Record<string, unknown>) => {
+          registryCalls.push(options ?? {})
+          return { result: async () => runtimeMock.reply as never }
+        },
+      }
+      await completeText(model, 'registry prompt', { maxTokens: 300, reasoning: 'medium', registry: registry as never })
+      expect(registryCalls).toHaveLength(1)
+      expect(registryCalls[0]).toMatchObject({ maxTokens: 300, reasoning: 'medium' })
+    } finally {
+      setCompleteBackend(null)
+    }
+  })
+
+  it('omits the reasoning key from streamOptions when reasoning is not provided', async () => {
+    runtimeMock.completeCalls.length = 0
+    setCompleteBackend(null)
+    try {
+      const model = { id: 'test-model' } as never
+      await completeText(model, 'no reasoning standalone', { maxTokens: 128 })
+      expect(runtimeMock.completeCalls).toHaveLength(1)
+      expect('reasoning' in runtimeMock.completeCalls[0].options).toBe(false)
+      expect(runtimeMock.completeCalls[0].options.reasoning).toBeUndefined()
+
+      const registryCalls: Array<Record<string, unknown>> = []
+      const registry = {
+        streamSimple: (_m: unknown, _ctx: unknown, options?: Record<string, unknown>) => {
+          registryCalls.push(options ?? {})
+          return { result: async () => runtimeMock.reply as never }
+        },
+      }
+      await completeText(model, 'no reasoning registry', { maxTokens: 128, registry: registry as never })
+      expect(registryCalls).toHaveLength(1)
+      expect('reasoning' in registryCalls[0]).toBe(false)
+      expect(registryCalls[0].reasoning).toBeUndefined()
     } finally {
       setCompleteBackend(null)
     }

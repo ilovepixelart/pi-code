@@ -15,7 +15,7 @@
  * throw and the caller falls back to its non-model behavior.
  */
 
-import type { Api, AssistantMessage, Context, Model, ModelsSimpleStreamOptions, Usage } from '@earendil-works/pi-ai'
+import type { Api, AssistantMessage, Context, Model, ModelsSimpleStreamOptions, ThinkingLevel, Usage } from '@earendil-works/pi-ai'
 import { ModelRuntime } from '@earendil-works/pi-coding-agent'
 
 /** The completion backend: model + context -> assistant message. Overridable for tests. */
@@ -62,6 +62,8 @@ export interface CompleteOptions {
   registry?: CompletionRegistry
   /** Output cap; a summary/decision does not need the model's full budget. */
   maxTokens?: number
+  /** Thinking effort level for the one-off turn; omitted leaves thinking off. */
+  reasoning?: ThinkingLevel
   signal?: AbortSignal
 }
 
@@ -95,7 +97,11 @@ export async function completeText(model: Model<Api>, prompt: string, options: C
     systemPrompt: options.system,
     messages: [{ role: 'user', content: prompt, timestamp: Date.now() }],
   }
-  const streamOptions = { maxTokens: options.maxTokens ?? 1024, signal: options.signal }
+  const streamOptions: ModelsSimpleStreamOptions = {
+    maxTokens: options.maxTokens ?? 1024,
+    signal: options.signal,
+    ...(options.reasoning !== undefined ? { reasoning: options.reasoning } : {}),
+  }
   const message = options.registry && !backendOverridden ? await options.registry.streamSimple(model, context, streamOptions).result() : await (await standaloneBackend())(model, context, streamOptions)
   // pi-ai reports a provider failure or a fired signal by resolving, never rejecting: the
   // message then has no text, and returned as an answer it is indistinguishable from one.
