@@ -174,8 +174,9 @@ function parseRateLimits(headers: Record<string, string>): RateLimitSnapshot | u
 function readCodexWindow(value: unknown): { key: 'five_hour' | 'seven_day'; window: RateLimitWindow } | undefined {
   if (typeof value !== 'object' || value === null) return undefined
   const { used_percent: used, window_minutes: minutes, reset_at: resetAt } = value as Record<string, unknown>
-  const key = minutes === 300 ? 'five_hour' : minutes === 10080 ? 'seven_day' : undefined
-  if (!key || typeof used !== 'number' || !Number.isFinite(used)) return undefined
+  if (minutes !== 300 && minutes !== 10080) return undefined
+  const key = minutes === 300 ? 'five_hour' : 'seven_day'
+  if (typeof used !== 'number' || !Number.isFinite(used)) return undefined
   const window: RateLimitWindow = { used_percentage: Math.max(0, Math.min(100, used)) }
   if (typeof resetAt === 'number' && Number.isFinite(resetAt)) window.resets_at = resetAt
   return { key, window }
