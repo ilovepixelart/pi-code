@@ -286,6 +286,111 @@ describe('/goal command', () => {
   })
 })
 
+describe('judge environment', () => {
+  const judge = { provider: 'openai-codex', id: 'gpt-6.2-sol', name: 'Sol', reasoning: true, contextWindow: 150_000, maxTokens: 128_000 }
+  const session = { provider: 'local', id: judge.id, reasoning: true, contextWindow: 65_536, maxTokens: 512 }
+  const legacy = { provider: 'local', id: 'legacy-judge', name: 'Haiku alias', reasoning: false }
+  const sharedId = { ...judge, provider: 'other' }
+  const ambiguous = [
+    { ...judge, id: 'org/sol' },
+    { ...judge, provider: 'openai-codex/org', id: 'sol' },
+  ]
+  const available = [session, sharedId, legacy, judge, ...ambiguous]
+
+  it('selects the exact provider even when the session, another provider and a legacy override are available', async () => {
+    process.env.PI_GOAL_JUDGE_PROVIDER = ' openai-codex '
+    process.env.PI_GOAL_JUDGE_MODEL = ' gpt-6.2-sol '
+    process.env.PI_GOAL_JUDGE_THINKING = ' LOW '
+    process.env.ANTHROPIC_DEFAULT_HAIKU_MODEL = 'haiku'
+    const t = setup({ model: session, available })
+    await t.goal('checks pass')
+    notMet('one check is missing')
+    await t.agentEnd()
+    met('all checks passed')
+    await t.agentEnd()
+    expect(calls.map(({ model, options }) => [model.provider, model.id, options.reasoning, options.maxTokens])).toEqual([
+      ['openai-codex', 'gpt-6.2-sol', 'low', 128_000],
+      ['openai-codex', 'gpt-6.2-sol', 'low', 128_000],
+    ])
+    expect(t.ctx.model).toEqual({ provider: 'local', id: 'gpt-6.2-sol', reasoning: true, contextWindow: 65_536, maxTokens: 512 })
+    expect(t.continuations()).toHaveLength(1)
+    expect(t.appended.at(-1)?.data).toEqual({ state: 'achieved', condition: 'checks pass' })
+  })
+
+  it('accepts a provider-qualified model with slashes in its id and defaults only the effort', async () => {
+    const namespaced = { ...judge, id: 'org/sol' }
+    process.env.PI_GOAL_JUDGE_MODEL = 'openai-codex/org/sol'
+    const t = setup({ model: session, available: [{ ...namespaced, provider: 'other' }, namespaced] })
+    await t.goal('done')
+    met('done')
+    await t.agentEnd()
+    expect(calls).toHaveLength(1)
+    expect(calls[0].model).toBe(namespaced)
+    expect(calls[0].options.reasoning).toBe('medium')
+  })
+
+  it('accepts a literal model id containing slashes when the provider is set separately', async () => {
+    const namespaced = { ...judge, id: 'org/sol' }
+    process.env.PI_GOAL_JUDGE_PROVIDER = 'openai-codex'
+    process.env.PI_GOAL_JUDGE_MODEL = 'org/sol'
+    const t = setup({ model: session, available: [namespaced] })
+    await t.goal('done')
+    met('done')
+    await t.agentEnd()
+    expect(calls).toHaveLength(1)
+    expect(calls[0].model).toBe(namespaced)
+  })
+
+  it('uses an effort-only override with the session model, with off omitting the reasoning option', async () => {
+    process.env.PI_GOAL_JUDGE_PROVIDER = ' '
+    process.env.PI_GOAL_JUDGE_MODEL = ' '
+    process.env.PI_GOAL_JUDGE_THINKING = 'off'
+    const t = setup({ model: session, available })
+    await t.goal('done')
+    met('done')
+    await t.agentEnd()
+    expect(calls).toHaveLength(1)
+    expect(calls[0].model).toBe(session)
+    expect(calls[0].options).not.toHaveProperty('reasoning')
+  })
+
+  it('also applies effort-only overrides to the legacy model without changing its fuzzy lookup', async () => {
+    process.env.ANTHROPIC_DEFAULT_HAIKU_MODEL = ' HAIKU '
+    process.env.PI_GOAL_JUDGE_THINKING = 'off'
+    const t = setup({ model: session, available })
+    await t.goal('done')
+    met('done')
+    await t.agentEnd()
+    expect(calls).toHaveLength(1)
+    expect(calls[0].model).toBe(legacy)
+    expect(calls[0].options).not.toHaveProperty('reasoning')
+  })
+
+  it.each([
+    { name: 'provider without model', provider: 'openai-codex', model: '', thinking: 'medium', invalid: 'PI_GOAL_JUDGE_MODEL' },
+    { name: 'ambiguous bare id', provider: '', model: 'gpt-6.2-sol', thinking: 'medium', invalid: 'PI_GOAL_JUDGE_MODEL' },
+    { name: 'unavailable provider with an id that exists elsewhere', provider: 'unavailable', model: 'gpt-6.2-sol', thinking: 'medium', invalid: 'PI_GOAL_JUDGE_MODEL' },
+    { name: 'partial model id', provider: 'openai-codex', model: 'sol', thinking: 'medium', invalid: 'PI_GOAL_JUDGE_MODEL' },
+    { name: 'conflicting qualified id and provider', provider: 'other', model: 'openai-codex/gpt-6.2-sol', thinking: 'medium', invalid: 'PI_GOAL_JUDGE_MODEL' },
+    { name: 'qualified id that matches two provider and model pairs', provider: '', model: 'openai-codex/org/sol', thinking: 'medium', invalid: 'PI_GOAL_JUDGE_MODEL' },
+    { name: 'unknown effort', provider: '', model: 'openai-codex/gpt-6.2-sol', thinking: 'turbo', invalid: 'PI_GOAL_JUDGE_THINKING' },
+    { name: 'effort the selected model cannot use', provider: 'openai-codex', model: 'gpt-6.2-sol', thinking: 'max', invalid: 'PI_GOAL_JUDGE_THINKING' },
+  ])('warns and sends no transcript for $name instead of falling back or clamping', async ({ provider, model, thinking, invalid }) => {
+    process.env.PI_GOAL_JUDGE_PROVIDER = provider
+    process.env.PI_GOAL_JUDGE_MODEL = model
+    process.env.PI_GOAL_JUDGE_THINKING = thinking
+    process.env.ANTHROPIC_DEFAULT_HAIKU_MODEL = 'haiku'
+    const t = setup({ model: session, available })
+    met('a fallback would have accepted')
+    await t.goal('done')
+    await t.agentEnd()
+    expect(calls).toHaveLength(0)
+    expect(t.lastNote()).toEqual({ msg: expect.stringMatching(new RegExp(`^Goal evaluator error: ${invalid}.*The goal stays set`)), level: 'warning' })
+    expect(t.sent).toHaveLength(1)
+    expect(t.appended).toEqual([{ type: 'goal', data: { state: 'active', condition: 'done' } }])
+  })
+})
+
 describe('goal evaluation', () => {
   // Claude Code sets no output cap on the evaluator, so it gets the model's own limit; a
   // 512-token cap cut long quoted reasons off mid-JSON and left a met goal active (#460).

@@ -9,9 +9,8 @@
  * - `/goal <condition>` sets (or replaces) the goal and starts a turn with Claude's
  *   kickoff directive; `/goal` shows status; `/goal clear` (stop/off/reset/none/cancel)
  *   removes it. The condition is capped at 4,000 characters.
- * - The evaluator is the session model, or ANTHROPIC_DEFAULT_HAIKU_MODEL resolved against
- *   the models this user can run. It reads the branch transcript trimmed to half its
- *   context window and cannot run tools, so the condition must be provable from output.
+ * - The evaluator reads the branch transcript trimmed to half its context window and
+ *   cannot run tools, so the condition must be provable from output.
  * - The Stop hooks' consecutive-block cap (CLAUDE_CODE_STOP_HOOK_BLOCK_CAP, default 8)
  *   bounds a stalled loop: that many not-met verdicts in a row on turns that used no tool
  *   pause the loop with a warning, goal still set, until the next user prompt.
@@ -36,7 +35,7 @@
  */
 
 import * as os from 'node:os'
-import type { ThinkingLevel } from '@earendil-works/pi-ai'
+import { getSupportedThinkingLevels, type ThinkingLevel } from '@earendil-works/pi-ai'
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent'
 import { hookFiles, readSettingsDisableAllHooks, stopHookBlockCap } from './hooks/index.ts'
 import {
@@ -74,7 +73,6 @@ const GOAL_ENTRY = 'goal'
 const GOAL_MESSAGE = 'goal'
 /** Claude's prompt-hook default; a slow evaluator is an error, not a stall. */
 const EVALUATOR_TIMEOUT_MS = 30_000
-const EVALUATOR_REASONING: ThinkingLevel = 'medium'
 /** Claude trims the transcript to half the evaluator's context window. */
 const TRANSCRIPT_WINDOW_SHARE = 0.5
 const CHARS_PER_TOKEN = 4
@@ -175,11 +173,31 @@ function goalUnavailable(ctx: Pick<ExtensionContext, 'cwd' | 'isProjectTrusted' 
   return undefined
 }
 
-/** Claude evaluates on its small fast model, ANTHROPIC_DEFAULT_HAIKU_MODEL overriding it;
- * pi has no such tier, so the session model stands in unless the override names one of
- * the models this user can run. */
-function evaluatorModel(ctx: ExtensionContext): ExtensionContext['model'] {
-  return resolveModelOverride(ctx, process.env.ANTHROPIC_DEFAULT_HAIKU_MODEL?.trim() || undefined)
+interface GoalJudge {
+  model: NonNullable<ExtensionContext['model']>
+  reasoning?: ThinkingLevel
+}
+
+function resolveJudge(ctx: Pick<ExtensionContext, 'model' | 'modelRegistry'>): GoalJudge | undefined {
+  const provider = process.env.PI_GOAL_JUDGE_PROVIDER?.trim()
+  const id = process.env.PI_GOAL_JUDGE_MODEL?.trim()
+  let model: ExtensionContext['model']
+  if (provider || id) {
+    if (!id || (!provider && !id.includes('/'))) throw new Error('PI_GOAL_JUDGE_MODEL must be a model ID with PI_GOAL_JUDGE_PROVIDER set, or provider/model')
+    const matches = ctx.modelRegistry.getAvailable().filter((candidate) => (provider ? candidate.provider === provider && candidate.id === id : `${candidate.provider}/${candidate.id}` === id))
+    if (matches.length !== 1) throw new Error('PI_GOAL_JUDGE_MODEL must identify exactly one available model')
+    model = matches[0]
+  } else {
+    model = resolveModelOverride(ctx, process.env.ANTHROPIC_DEFAULT_HAIKU_MODEL?.trim() || undefined)
+  }
+  if (!model) return undefined
+
+  const effort = process.env.PI_GOAL_JUDGE_THINKING?.trim().toLowerCase()
+  if (!effort) return { model, reasoning: 'medium' }
+  const supported = getSupportedThinkingLevels(model)
+  const level = supported.find((candidate) => candidate === effort)
+  if (!level) throw new Error(`PI_GOAL_JUDGE_THINKING must be one of ${supported.join(', ')} for ${model.provider}/${model.id}`)
+  return { model, reasoning: level === 'off' ? undefined : level }
 }
 
 function transcriptBudget(model: { contextWindow?: number }): number {
@@ -309,7 +327,7 @@ export default function goalExtension(pi: ExtensionAPI) {
     send(`Goal not yet met (turn ${active.iterations}${spent}): ${reason}\nGoal: ${active.condition}`, { triggerTurn: true })
   }
 
-  async function askEvaluator(ctx: ExtensionContext, active: ActiveGoal, model: NonNullable<ExtensionContext['model']>): Promise<GoalVerdict> {
+  async function askEvaluator(ctx: ExtensionContext, active: ActiveGoal, { model, reasoning }: GoalJudge): Promise<GoalVerdict> {
     const transcript = renderTranscript(branchMessages(ctx), transcriptBudget(model))
     // Esc during the evaluation aborts the run's signal; the call must die with it, or
     // a late verdict would queue the next goal turn into a run the user just stopped.
@@ -318,7 +336,7 @@ export default function goalExtension(pi: ExtensionAPI) {
     const { text, usage } = await completeText(model, evaluatorPrompt(transcript, active.condition), {
       system: EVALUATOR_SYSTEM,
       maxTokens: modelOutputLimit(model),
-      reasoning: EVALUATOR_REASONING,
+      reasoning,
       signal,
       registry: ctx.modelRegistry,
     })
@@ -332,14 +350,14 @@ export default function goalExtension(pi: ExtensionAPI) {
     const active = goal
     if (!active) return
     const startedGeneration = generation
-    const model = evaluatorModel(ctx)
-    if (!model) {
-      tell(ctx, 'Goal evaluator has no model to run on; the goal stays set.', 'warning')
-      return
-    }
     let verdict: GoalVerdict
     try {
-      verdict = await askEvaluator(ctx, active, model)
+      const judge = resolveJudge(ctx)
+      if (!judge) {
+        tell(ctx, 'Goal evaluator has no model to run on; the goal stays set.', 'warning')
+        return
+      }
+      verdict = await askEvaluator(ctx, active, judge)
     } catch (error) {
       // A user interrupt is not an evaluator failure: the goal stays, nothing to say.
       if (ctx.signal?.aborted) return
