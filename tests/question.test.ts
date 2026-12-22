@@ -167,6 +167,12 @@ describe('question execute', () => {
     expect(result.details).toEqual({ question: 'Pick one', options: [], answer: null })
   })
 
+  it('asks pi to report the question as blocked while the form is open', async () => {
+    const custom = vi.fn().mockResolvedValue(null)
+    await setup().execute('call-1', { question: 'Pick one', options: OPTIONS }, undefined, undefined, { hasUI: true, mode: 'tui', ui: { custom } })
+    expect(custom).toHaveBeenCalledWith(expect.any(Function), { blocked: { kind: 'question', message: 'Waiting for an answer' } })
+  })
+
   it('reports a cancelled overlay with a null answer', async () => {
     const result = await setup().execute('call-1', { question: 'Pick one', options: OPTIONS }, undefined, undefined, uiCtx(null))
     expect(result.content).toEqual([{ type: 'text', text: 'User cancelled the selection' }])
