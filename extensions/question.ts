@@ -698,6 +698,7 @@ export async function askViaOverlay(specs: QuestionSpec[], ctx: ExtensionContext
     if (saved.every(Boolean)) return { kind: 'submit', answers: saved }
     let active = saved.indexOf(undefined)
 
+    const options = { blocked: { kind: 'question', message: 'Waiting for an answer' } } as const
     return await ctx.ui.custom<FormResult | null>((tui, theme, _kb, done) => {
       const states = specs.map((spec): QuestionState => {
         const common = { rows: questionRows(spec), cursor: 0, typing: false, draft: new Input({ prompt: '', placeholder: textRowLabel(spec.multiSelect), placeholderStyle: (text) => theme.fg('dim', text) }) }
@@ -967,7 +968,7 @@ export async function askViaOverlay(specs: QuestionSpec[], ctx: ExtensionContext
         },
         dispose,
       }
-    })
+    }, options)
   } finally {
     dispose()
   }
