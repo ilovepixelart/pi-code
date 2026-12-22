@@ -288,20 +288,22 @@ export default function backgroundBashExtension(pi: ExtensionAPI, limits: { maxO
 
   // The footer counts running background commands, as Claude's footer shows background tasks.
   const showFooter = (ctx: ExtensionContext): void => {
-    if (!ctx.hasUI) return
     const status = shellsFooterText(runningShells())
     ctx.ui.setStatus('background-shells', status === undefined ? undefined : ctx.ui.theme.fg('accent', status))
   }
 
   pi.on('session_start', (_event, ctx) => {
     registerBash(backgroundAllowed(ctx))
+    // Headless children share the process with the UI session that owns these jobs.
+    if (!ctx.hasUI) return
     notices.attach(pi, sessionHasTurns(ctx))
     setShellsListener(() => showFooter(ctx))
     // Commands that kept running across a session switch show from the start.
     showFooter(ctx)
   })
   pi.on('agent_start', () => notices.markPrompted(pi))
-  pi.on('session_shutdown', (event) => {
+  pi.on('session_shutdown', (event, ctx) => {
+    if (!ctx.hasUI) return
     notices.detach(pi)
     setShellsListener(undefined)
     // On quit nothing is left to read a command's output: stop them all. A session
