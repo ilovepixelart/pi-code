@@ -713,6 +713,19 @@ describe('monitor tool', () => {
     expect(sent[0]?.options.triggerTurn).toBe(false)
   })
 
+  it('keeps monitor events and watches with the UI across a headless child session', async () => {
+    const parent = setup()
+    const id = idOf(await parent.monitor({ command: 'sleep 30' }))
+    const child = setup({ hasUI: false })
+    await parent.monitor({ command: 'echo ready' })
+    await until(() => parent.sent.length > 0)
+    expect(parent.sent[0]?.message.content).toContain('ready')
+    child.emit('session_shutdown', { reason: 'new' })
+    expect(shell(id)?.state).toBe('running')
+    child.emit('session_shutdown', { reason: 'quit' })
+    expect(shell(id)?.state).toBe('running')
+  })
+
   it('stops monitors, and only monitors, when the session switches', async () => {
     const { monitor, emit, sent } = setup()
     const id = idOf(await monitor({ command: 'sleep 30' }))

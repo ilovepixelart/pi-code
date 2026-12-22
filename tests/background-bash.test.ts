@@ -475,6 +475,20 @@ describe('bash tool', () => {
     expect(h.sent[0]?.options.triggerTurn).toBe(false)
   })
 
+  it('keeps notices, the footer and running commands with the UI when a headless child starts and quits', async () => {
+    const parent = setup()
+    const id = idOf(await parent.bash('long', { command: 'sleep 30', run_in_background: true }))
+    const child = setup({ hasUI: false })
+    await parent.bash('short', { command: 'echo done', run_in_background: true })
+    await until(() => parent.sent.length + child.sent.length > 0)
+    expect(parent.sent).toHaveLength(1)
+    expect(child.sent).toHaveLength(0)
+    child.emit('session_shutdown', { reason: 'quit' })
+    expect(allShells().find((shell) => shell.id === id)?.state).toBe('running')
+    await parent.stop('stop', { task_id: id })
+    expect(parent.footer()).toBeUndefined()
+  })
+
   it('holds a notice while no session is attached and delivers it to the next one', async () => {
     const h = setup()
     await h.bash('t1', { command: 'sleep 0.2', run_in_background: true })

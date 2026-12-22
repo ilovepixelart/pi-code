@@ -498,11 +498,14 @@ export default function monitorExtension(pi: ExtensionAPI, limits: MonitorLimits
 
   pi.on('session_start', (_event, ctx) => {
     followBash(ctx)
+    // Headless children share the process with the UI session that owns these jobs.
+    if (!ctx.hasUI) return
     events.attach(pi, sessionHasTurns(ctx))
   })
   pi.on('session_tree', (_event, ctx) => followBash(ctx))
   pi.on('agent_start', () => events.markPrompted(pi))
-  pi.on('session_shutdown', (event) => {
+  pi.on('session_shutdown', (event, ctx) => {
+    if (!ctx.hasUI) return
     events.detach(pi)
     if (!ENDING_REASONS.has(event.reason)) return
     // On quit nothing is left to read any command's output; the bash extension does the
