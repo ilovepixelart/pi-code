@@ -6,8 +6,9 @@
  * into the system prompt each session. The default store is pi's own, under
  * ~/.pi/agent/memory/<project-slug>/; `autoMemoryStorage: "claude"` selects the
  * store Claude Code itself keeps at <claude config>/projects/<project>/memory/,
- * read and written in place so both tools share one set of memories. The agent
- * manages memories through the memory tool (save / read / delete / list).
+ * read and written in place so both tools share one set of memories.
+ * `autoMemoryStorage: "longmemory"` opts into the optional LongMemory backend.
+ * The agent manages memories through the memory tool (save / read / delete / list).
  */
 
 import { spawn } from 'node:child_process'
@@ -20,6 +21,7 @@ import { type ExtensionAPI, type ExtensionCommandContext, getAgentDir, SettingsM
 import { Type } from 'typebox'
 import { atomicWriteFile } from './internal/atomic-write.ts'
 import { claudeConfigDir } from './internal/config-dir.ts'
+import { createLongMemoryProvider, type LongMemoryOptions, type LongMemoryProvider } from './internal/longmemory.ts'
 import { readManagedSettings } from './internal/managed-settings.ts'
 import { capForContext } from './internal/output-guard.ts'
 import { isProjectApprovedSilently } from './internal/project-approval.ts'
@@ -87,7 +89,7 @@ export function memoryDir(cwd: string): string {
 /** Which per-project store auto memory uses: pi's own, or the one Claude Code
  * keeps. The claude store is read and written in place, so both tools share one
  * set of memories. */
-export type MemoryStorage = 'pi' | 'claude'
+export type MemoryStorage = 'pi' | 'claude' | 'longmemory'
 
 /** Claude Code cuts a project directory name at this length and appends a hash. */
 const CLAUDE_SLUG_MAX = 200
@@ -134,10 +136,13 @@ export function claudeMemoryDir(cwd: string, home: string = os.homedir()): strin
 }
 
 /** The `autoMemoryStorage` setting: 'claude' selects Claude Code's per-project
- * store; anything else, absent or mistyped, keeps pi's own, so a typo cannot
- * silently strand an existing store. */
+ * store and 'longmemory' the optional LongMemory backend; anything else, absent
+ * or mistyped, keeps pi's own, so a typo cannot silently strand an existing store. */
 function memoryStorageSetting(setting: unknown): MemoryStorage {
-  return typeof setting === 'string' && setting.trim().toLowerCase() === 'claude' ? 'claude' : 'pi'
+  const value = typeof setting === 'string' ? setting.trim().toLowerCase() : ''
+  if (value === 'claude') return 'claude'
+  if (value === 'longmemory') return 'longmemory'
+  return 'pi'
 }
 
 /** The store location, honoring an `autoMemoryDirectory` override. Claude requires
@@ -428,7 +433,7 @@ const ENTRY_LINE = /^(\s*-\s*\[(?:[^[\]]|\[[^[\]]*\])*\]\(([^()\s]+)\.md\))(.*)$
 
 /** What a new entry puts between its link and its description: each store's own
  * format, so a pi save leaves a Claude index in the shape Claude Code writes. */
-const NEW_ENTRY_SEPARATOR: Record<MemoryStorage, string> = { pi: ': ', claude: ' — ' }
+const NEW_ENTRY_SEPARATOR: Record<MemoryStorage, string> = { pi: ': ', claude: ' — ', longmemory: ': ' }
 
 /** The separator an existing entry already has (a colon or any dash), kept verbatim
  * when the line is rewritten. */
@@ -507,6 +512,15 @@ export function removeIndexLine(index: string, name: string, stem: string = inde
   const lines = indexLines(index).filter((line) => entryOf(line)?.target !== stem)
   const eol = lineEnding(index)
   return lines.length > 0 ? `${lines.join(eol)}${eol}` : ''
+}
+
+function longMemoryText(result: unknown): string {
+  if (typeof result === 'string') return capForContext(result)
+  try {
+    return capForContext(JSON.stringify(result, null, 2) ?? String(result))
+  } catch {
+    return capForContext(String(result))
+  }
 }
 
 const MemoryParams = Type.Object({
@@ -612,6 +626,29 @@ export default function memoryExtension(pi: ExtensionAPI): void {
   // rename landing within one mtime tick at the same size would slip past the token.
   let indexCache: { token: string; index: string } | null = null
 
+  let longMemory: LongMemoryProvider | undefined
+  let longMemoryLoading: Promise<LongMemoryProvider> | undefined
+  let longMemoryOptions: LongMemoryOptions = {}
+
+  const openLongMemory = async (): Promise<LongMemoryProvider> => {
+    if (longMemory) return longMemory
+    longMemoryLoading ??= createLongMemoryProvider(longMemoryOptions)
+    try {
+      longMemory = await longMemoryLoading
+      return longMemory
+    } catch (error) {
+      longMemoryLoading = undefined
+      throw error
+    }
+  }
+
+  const closeLongMemory = async (): Promise<void> => {
+    const opened = longMemory ?? (await longMemoryLoading?.catch(() => undefined))
+    longMemory = undefined
+    longMemoryLoading = undefined
+    if (opened) await opened.close()
+  }
+
   const indexStatToken = (): string => {
     try {
       return statToken(path.join(dir, INDEX_FILE))
@@ -633,13 +670,21 @@ export default function memoryExtension(pi: ExtensionAPI): void {
   // touches the parent store. Read per call so tests can flip the env var.
   const inSubagent = (): boolean => Boolean(process.env.PI_CODE_SUBAGENT)
 
-  pi.on('session_start', (_event, ctx) => {
+  pi.on('session_start', async (_event, ctx) => {
     if (inSubagent()) return
+    await closeLongMemory()
     const approved = isProjectApprovedSilently(ctx)
     const settings = readMemorySettings(memorySettingsFiles(ctx.cwd, os.homedir(), approved))
     enabled = autoMemoryEnabled(settings.autoMemoryEnabled, process.env)
     const override = typeof settings.autoMemoryDirectory === 'string' ? settings.autoMemoryDirectory : undefined
     storage = memoryStorageSetting(settings.autoMemoryStorage)
+    longMemoryOptions =
+      storage === 'longmemory'
+        ? {
+            tenant_id: projectSlug(memoryProject(ctx.cwd)),
+            user_id: process.env.USER ?? process.env.USERNAME ?? 'pi-code',
+          }
+        : {}
     // Pi-store housekeeping only: in the claude storage mode the pi store is unused.
     if (storage === 'pi') migrateLegacyStore(ctx.cwd)
     dir = enabled ? resolveMemoryDir(ctx.cwd, override, storage) : memoryDir(ctx.cwd)
@@ -649,6 +694,10 @@ export default function memoryExtension(pi: ExtensionAPI): void {
       .split('\n')
       .filter((l) => l.startsWith('- ')).length
     if (count > 0) ctx.ui.notify(`Memory: ${count} memories loaded`, 'info')
+  })
+
+  pi.on('session_shutdown', async () => {
+    await closeLongMemory()
   })
 
   pi.on('before_agent_start', (event) => {
@@ -668,6 +717,44 @@ export default function memoryExtension(pi: ExtensionAPI): void {
       return { content: [{ type: 'text' as const, text: 'Auto memory is disabled (autoMemoryEnabled is false or CLAUDE_CODE_DISABLE_AUTO_MEMORY is set). No memory was read or written.' }], details: {} }
     }
     return undefined
+  }
+
+  async function longMemorySave(name: string | undefined, description: string | undefined, content: string | undefined): Promise<MemoryToolResult> {
+    if (!name || !description || !content) {
+      return { content: [{ type: 'text', text: 'save requires name, description, and content.' }], details: {} }
+    }
+    try {
+      const memory = await openLongMemory()
+      await memory.ingest({ user_id: longMemoryOptions.user_id ?? 'pi-code', text: `# ${name}\n${description}\n\n${content}` })
+      return { content: [{ type: 'text', text: `Saved memory ${name} to LongMemory.` }], details: {} }
+    } catch (error) {
+      return { content: [{ type: 'text', text: `LongMemory save failed: ${errorMessage(error)}.` }], details: {} }
+    }
+  }
+
+  async function longMemoryRead(name: string | undefined): Promise<MemoryToolResult> {
+    if (!name) return { content: [{ type: 'text', text: 'read requires name.' }], details: {} }
+    try {
+      const memory = await openLongMemory()
+      return { content: [{ type: 'text', text: longMemoryText(await memory.recall({ text: name, mode: 'strict' })) }], details: {} }
+    } catch (error) {
+      return { content: [{ type: 'text', text: `LongMemory read failed: ${errorMessage(error)}.` }], details: {} }
+    }
+  }
+
+  async function longMemoryAction(params: { action: string; name?: string; description?: string; content?: string }): Promise<MemoryToolResult> {
+    const name = params.name ? slugifyName(params.name) : undefined
+    if (params.action === 'save') return longMemorySave(name, params.description, params.content)
+    if (params.action === 'read') return longMemoryRead(name)
+    if (params.action === 'list') {
+      return { content: [{ type: 'text', text: 'LongMemory recall is query-based: use the memory tool with action "read" and a name.' }], details: {} }
+    }
+    return { content: [{ type: 'text', text: 'LongMemory has no delete operation; nothing was deleted.' }], details: {} }
+  }
+
+  function readAction(name: string | undefined): MemoryToolResult {
+    if (!name) return { content: [{ type: 'text', text: 'read requires name.' }], details: {} }
+    return readMemory(dir, name)
   }
 
   async function saveAction(indexPath: string, name: string | undefined, description: string | undefined, content: string | undefined) {
@@ -701,15 +788,13 @@ export default function memoryExtension(pi: ExtensionAPI): void {
     async execute(_id, params) {
       const unavailable = memoryToolUnavailable()
       if (unavailable) return unavailable
+      if (storage === 'longmemory') return longMemoryAction({ ...params, action: String(params.action) })
       const name = params.name ? slugifyName(params.name) : undefined
       const indexPath = path.join(dir, INDEX_FILE)
 
       if (params.action === 'save') return saveAction(indexPath, name, params.description, params.content)
 
-      if (params.action === 'read') {
-        if (!name) return { content: [{ type: 'text' as const, text: 'read requires name.' }], details: {} }
-        return readMemory(dir, name)
-      }
+      if (params.action === 'read') return readAction(name)
 
       if (params.action === 'delete') return deleteAction(indexPath, name)
 
@@ -763,8 +848,11 @@ function showMemoryLocations(ctx: ExtensionCommandContext, home: string): void {
   const settings = readMemorySettings(memorySettingsFiles(ctx.cwd, home, approved))
   const isEnabled = autoMemoryEnabled(settings.autoMemoryEnabled, process.env)
   const override = typeof settings.autoMemoryDirectory === 'string' ? settings.autoMemoryDirectory : undefined
-  const store = resolveMemoryDir(ctx.cwd, override, memoryStorageSetting(settings.autoMemoryStorage))
-  const lines = ['Memory', `  Auto memory: ${isEnabled ? 'on' : 'off'}`, `  Store:       ${store}`, `  Index:       ${path.join(store, INDEX_FILE)}`, ...memoryFiles(ctx.cwd, home).map(({ label, file }) => `  ${label}: ${file}`), 'Edit one with /memory edit. Toggle with /memory on or /memory off.']
+  const storage = memoryStorageSetting(settings.autoMemoryStorage)
+  const longMemory = storage === 'longmemory'
+  const store = longMemory ? 'LongMemory (in-memory)' : resolveMemoryDir(ctx.cwd, override, storage)
+  const index = longMemory ? store : path.join(store, INDEX_FILE)
+  const lines = ['Memory', `  Auto memory: ${isEnabled ? 'on' : 'off'}`, `  Store:       ${store}`, `  Index:       ${index}`, ...memoryFiles(ctx.cwd, home).map(({ label, file }) => `  ${label}: ${file}`), 'Edit one with /memory edit. Toggle with /memory on or /memory off.']
   ctx.ui.notify(lines.join('\n'), 'info')
 }
 
